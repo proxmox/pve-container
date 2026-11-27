@@ -210,7 +210,9 @@ sub prepare {
         foreach my $disk (@$disks) {
             $disk->{dir} = "/proc/$pid/root$disk->{mp}";
         }
-        $task->{snapdir} = $task->{tmpdir};
+        # We create a `/etc/vzdump` directory in tmpdir. The container's contents should
+        # not interfere with it. Put the contents inside a separate subdir.
+        $task->{snapdir} = $task->{tmpdir} . '/contents';
     } else {
         unlock_vm($self, $vmid);
         die "unknown mode '$mode'\n"; # should not happen
