@@ -9,6 +9,7 @@ use File::Path qw(make_path);
 use Fcntl;
 use List::Util qw(any);
 
+use PVE::File;
 use PVE::RPCEnvironment;
 use PVE::RESTEnvironment qw(log_warn);
 use PVE::Storage::PBSPlugin;
@@ -20,6 +21,7 @@ use PVE::LXC;
 use PVE::LXC::Setup;
 use PVE::VZDump::ConvertOVZ;
 use PVE::Tools;
+use PVE::Tools qw(RESOLVE_IN_ROOT);
 use POSIX;
 
 # $opened is what recover_config returned for the archive file $archive, if anything.
@@ -617,28 +619,65 @@ sub restore_configuration_from_etc_vzdump {
 
     # restore: try to extract configuration from archive
 
-    my $pct_cfg_fn = "$rootdir/etc/vzdump/pct.conf";
-    my $pct_fwcfg_fn = "$rootdir/etc/vzdump/pct.fw";
-    my $ovz_cfg_fn = "$rootdir/etc/vzdump/vps.conf";
-    if (-f $pct_cfg_fn) {
-        my $raw = PVE::Tools::file_get_contents($pct_cfg_fn);
+    my $max_size = 16 * 1024 * 1024;
+
+    my $pct_cfg_fn = "pct.conf";
+    my $pct_fwcfg_fn = "pct.fw";
+    my $ovz_cfg_fn = "vps.conf";
+
+    my $etc_vzdump_dir = "$rootdir/etc/vzdump"; # for errors
+
+    my $etc_vzdump_fd =
+        PVE::Tools::open_in_root($rootdir, "/etc/vzdump", O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK);
+
+    # We call `openat2` relative to the container's `/etc/vzdump` from here on out.
+    # - The files should not be symlinks anyway, so nothing should try to point
+    #   into different directories, even *valid* ones.
+    # - Backups where this fails are most likely no proper PVE backups anyway.
+    #
+    # O_NONBLOCK is passed to guard against FIFOs inside the directory.
+
+    my sub open_vzdump_file {
+        my ($file) = @_;
+        return PVE::Tools::openat2(
+            fileno($etc_vzdump_fd),
+            $file,
+            O_RDONLY | O_NOFOLLOW | O_NONBLOCK,
+            0,
+            RESOLVE_IN_ROOT,
+        );
+    }
+
+    my $err;
+    my $fh = eval { open_vzdump_file($pct_cfg_fn) };
+    if ($fh) {
+        my $raw = PVE::File::safe_read_from($fh, $max_size, 0, "$etc_vzdump_dir/$pct_cfg_fn");
         my $oldconf = PVE::LXC::Config::parse_pct_config("/lxc/$vmid.conf", $raw);
 
         sanitize_and_merge_config($conf, $oldconf, $restricted, $unique);
 
-        unlink($pct_cfg_fn);
+        PVE::Tools::unlinkat(fileno($etc_vzdump_fd), $pct_cfg_fn, 0);
 
         # note: this file is possibly from the container itself in backups
         # created prior to pve-container 2.0-40 (PVE 5.x) / 3.0-5 (PVE 6.x)
         # only copy non-empty, non-symlink files, and only if the user is
         # allowed to modify the firewall config anyways
-        if (-f $pct_fwcfg_fn && !-l $pct_fwcfg_fn && -s $pct_fwcfg_fn) {
-            my $get_raw = sub { return PVE::Tools::file_get_contents($pct_fwcfg_fn) };
-            restore_firewall_config($vmid, $skip_fw, $get_raw);
-            unlink $pct_fwcfg_fn;
-        }
+        my $fw_fh = eval { open_vzdump_file($pct_fwcfg_fn) };
+        if ($fw_fh) {
+            my $fwcfg_raw =
+                PVE::File::safe_read_from($fw_fh, $max_size, 0, "$etc_vzdump_dir/$pct_fwcfg_fn");
 
-    } elsif (-f $ovz_cfg_fn) {
+            if ($fwcfg_raw && length($fwcfg_raw)) {
+                my $get_raw = sub { return $fwcfg_raw; };
+                restore_firewall_config($vmid, $skip_fw, $get_raw);
+                PVE::Tools::unlinkat(fileno($etc_vzdump_fd), $pct_fwcfg_fn, 0);
+            }
+        }
+        return;
+    }
+
+    $fh = eval { open_vzdump_file($ovz_cfg_fn) };
+    if ($fh) {
         print "###########################################################\n";
         print "Converting OpenVZ configuration to LXC.\n";
         print "Please check the configuration and reconfigure the network.\n";
@@ -646,18 +685,19 @@ sub restore_configuration_from_etc_vzdump {
 
         my $lxc_setup = PVE::LXC::Setup->new($conf, $rootdir); # detect OS
         $conf->{ostype} = $lxc_setup->{conf}->{ostype};
-        my $raw = PVE::Tools::file_get_contents($ovz_cfg_fn);
+        my $raw = PVE::File::safe_read_from($fh, $max_size, 0, "$etc_vzdump_dir/$ovz_cfg_fn");
         my $oldconf = PVE::VZDump::ConvertOVZ::convert_ovz($raw);
         foreach my $key (keys %$oldconf) {
             $conf->{$key} = $oldconf->{$key} if !defined($conf->{$key});
         }
-        unlink($ovz_cfg_fn);
+        PVE::Tools::unlinkat(fileno($etc_vzdump_fd), $ovz_cfg_fn, 0);
 
-    } else {
-        print "###########################################################\n";
-        print "Backup archive does not contain any configuration\n";
-        print "###########################################################\n";
+        return;
     }
+
+    print "###########################################################\n";
+    print "Backup archive does not contain any configuration\n";
+    print "###########################################################\n";
 }
 
 sub archive_is_oci_format {
