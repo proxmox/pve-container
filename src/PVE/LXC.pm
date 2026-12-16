@@ -1349,15 +1349,19 @@ sub get_interfaces {
 }
 
 sub manage_dhclient {
-    my ($action, $vmid, $ipversion, $eth, $rootdir) = @_;
+    my ($action, $vmid, $ipversion, $eth, $rootdir, $rootuid) = @_;
 
-    File::Path::make_path("/var/lib/lxc/$vmid/hook") if $action eq 'start';
-    my $pidfile = "/var/lib/lxc/$vmid/hook/dhclient$ipversion-$eth.pid";
-    my $leasefile = "/var/lib/lxc/$vmid/hook/dhclient$ipversion-$eth.leases";
+    my $hookdir = "/var/lib/lxc/$vmid/hook";
+    File::Path::make_path($hookdir) if $action eq 'start';
+
+    my $pidfile = "$hookdir/dhclient$ipversion-$eth.pid";
+    my $leasefile = "$hookdir/dhclient$ipversion-$eth.leases";
     my $scriptfile = '/usr/share/lxc/hooks/dhclient-script';
+
+    chown $rootuid, -1, $hookdir, $pidfile, $leasefile if $rootuid;
     run_in_ct_namespaces(
         $vmid,
-        ['net', 'uts'],
+        ['net', 'uts', 'user'],
         [
             '/usr/bin/aa-exec',
             '-p',
@@ -1426,12 +1430,13 @@ sub update_ipconfig {
 
         # step 1: add new IP, if this fails we cancel
         my $is_real_ip = ($newip && $newip !~ /^(?:auto|dhcp|manual)$/);
+        my ($id_map, $rootuid, $rootgid) = parse_id_maps($conf);
         if ($change_ip) {
             if ($newnet->{'host-managed'} && $newip && $newip eq 'dhcp') {
-                manage_dhclient('start', $vmid, $ipversion, $eth, $rootdir);
+                manage_dhclient('start', $vmid, $ipversion, $eth, $rootdir, $rootuid);
             }
             if ($optdata->{'host-managed'} && $oldip && $oldip eq 'dhcp') {
-                manage_dhclient('stop', $vmid, $ipversion, $eth, $rootdir);
+                manage_dhclient('stop', $vmid, $ipversion, $eth, $rootdir, $rootuid);
             }
 
             if ($is_real_ip) {
@@ -1442,7 +1447,7 @@ sub update_ipconfig {
                 }
             }
         } elsif ($optdata->{'host-managed'} && !$newnet->{'host-managed'}) {
-            manage_dhclient('stop', $vmid, $ipversion, $eth, $rootdir);
+            manage_dhclient('stop', $vmid, $ipversion, $eth, $rootdir, $rootuid);
         }
 
         # step 2: replace gateway
@@ -3252,8 +3257,9 @@ sub vm_start {
 
     update_lxc_config($vmid, $conf);
 
+    my $rootuid;
     eval {
-        my ($id_map, undef, undef) = PVE::LXC::parse_id_maps($conf);
+        (my $id_map, $rootuid, undef) = PVE::LXC::parse_id_maps($conf);
         PVE::LXC::validate_id_maps($id_map);
     };
     warn "lxc.idmap: $@" if $@;
@@ -3314,12 +3320,12 @@ sub vm_start {
     my $rootdir = "/proc/$pid/root";
 
     for my $eth (@managed_dhcpv4_interfaces) {
-        eval { manage_dhclient('start', $vmid, 4, $eth, $rootdir) };
+        eval { manage_dhclient('start', $vmid, 4, $eth, $rootdir, $rootuid) };
         PVE::RESTEnvironment::log_warn("DHCP failed - $@") if $@;
     }
 
     for my $eth (@managed_dhcpv6_interfaces) {
-        eval { manage_dhclient('start', $vmid, 6, $eth, $rootdir) };
+        eval { manage_dhclient('start', $vmid, 6, $eth, $rootdir, $rootuid) };
         PVE::RESTEnvironment::log_warn("DHCP failed - $@") if $@;
     }
 
