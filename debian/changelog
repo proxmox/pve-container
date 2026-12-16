@@ -1,3 +1,15 @@
+pve-container (6.1.30) trixie; urgency=medium
+
+  * vzdump: put suspend mode content into extra subdir, to avoid interference
+    between container contents and vzdump metadata.
+
+  * host-managed dhcp: attach to container user namespace, making the behaviour
+    consistent with upstream LXC.
+
+  * restore: use new open_in_root/openat2 helper to read config files.
+
+ -- Proxmox Support Team <support@proxmox.com>  Wed, 16 Dec 2026 14:41:22 +0100
+
 pve-container (6.1.29) trixie; urgency=medium
 
   * networking: don't apply container environment variables when attaching
