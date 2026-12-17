@@ -213,6 +213,7 @@ sub prepare {
         # We create a `/etc/vzdump` directory in tmpdir. The container's contents should
         # not interfere with it. Put the contents inside a separate subdir.
         $task->{snapdir} = $task->{tmpdir} . '/contents';
+        mkdir($task->{snapdir});
     } else {
         unlock_vm($self, $vmid);
         die "unknown mode '$mode'\n"; # should not happen
